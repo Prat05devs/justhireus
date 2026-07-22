@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-labelledby="title">
+  <title id="title">JustHireUs</title>
+  <rect width="32" height="32" rx="9" fill="#14231d"/>
+  <path d="M9.5 10.5v8.25c0 3.05 1.85 4.75 4.55 4.75 2.65 0 4.45-1.7 4.45-4.75V10.5" fill="none" stroke="#edf6f0" stroke-width="2.25" stroke-linecap="round"/>
+  <path d="M18.5 15.75h4" fill="none" stroke="#8cc5a4" stroke-width="2.25" stroke-linecap="round"/>
+  <circle cx="22.5" cy="10.5" r="2" fill="#c47a47"/>
+</svg>

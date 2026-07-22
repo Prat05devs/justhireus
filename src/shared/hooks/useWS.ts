@@ -1,0 +1,264 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
+import type { ConnSt, Lead, LogLine } from "../../types";
+import type { WSMessage } from "../../api/types";
+
+const READY_RETRY_MS = 180;
+const READY_ATTEMPTS = 60;
+
+const delay = (ms: number) => new Promise(resolve => window.setTimeout(resolve, ms));
+
+function readDevBackendConfig(): { port: number; token: string } | null {
+  if (!import.meta.env.DEV) return null;
+  const params = new URLSearchParams(window.location.search);
+  const rawPort = params.get("jhu_port")
+    || import.meta.env.VITE_JHU_BACKEND_PORT
+    || localStorage.getItem("jhu-dev-backend-port")
+    || "";
+  const token = params.get("jhu_token")
+    || import.meta.env.VITE_JHU_BACKEND_TOKEN
+    || localStorage.getItem("jhu-dev-backend-token")
+    || "";
+  const port = Number(rawPort);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535 || !token) return null;
+  if (params.has("jhu_port")) localStorage.setItem("jhu-dev-backend-port", String(port));
+  if (params.has("jhu_token")) localStorage.setItem("jhu-dev-backend-token", token);
+  return { port, token };
+}
+
+async function waitForBackendReady(port: number, isCurrent: () => boolean) {
+  for (let attempt = 0; attempt < READY_ATTEMPTS; attempt += 1) {
+    if (!isCurrent()) return false;
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/health`, { cache: "no-store" });
+      if (response.ok) return true;
+    } catch {
+      // The sidecar prints its port before uvicorn starts accepting connections.
+    }
+    await delay(READY_RETRY_MS);
+  }
+  return false;
+}
+
+export function useWS() {
+  const [conn, setConn] = useState<ConnSt>("disconnected");
+  const [port, setPort] = useState<number | null>(null);
+  const [apiToken, setApiToken] = useState<string | null>(null);
+  const [sidecarError, setSidecarError] = useState<string | null>(null);
+  const [logs, setLogs] = useState<LogLine[]>([]);
+  const [beat, setBeat] = useState(0);
+  const wsRef = useRef<WebSocket | null>(null);
+  const wsEndpointRef = useRef("");
+  const idRef = useRef(0);
+  const retryRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const readinessSeqRef = useRef(0);
+  const manuallyClosedRef = useRef(false);
+  const MAX_RETRY_DELAY = 30000;
+  const MAX_RETRIES = 20;
+
+  const addLog = useCallback((msg: string, kind: LogLine["kind"], src = "sys") => {
+    setLogs(p => [
+      { id: idRef.current++, ts: String(idRef.current).padStart(4, "0"), msg, src, kind },
+      ...p.slice(0, 149),
+    ]);
+  }, []);
+
+  const connect = useCallback((p: number, token: string) => {
+    const endpoint = `${p}:${token}`;
+    const current = wsRef.current;
+    if (current && wsEndpointRef.current === endpoint && (current.readyState === WebSocket.OPEN || current.readyState === WebSocket.CONNECTING)) return;
+    if (current) {
+      current.onclose = null;
+      current.close();
+    }
+    manuallyClosedRef.current = false;
+    setConn("connecting");
+    const ws = new WebSocket(`ws://127.0.0.1:${p}/ws?token=${encodeURIComponent(token)}`);
+    wsRef.current = ws;
+    wsEndpointRef.current = endpoint;
+    ws.onopen    = () => {
+      if (wsRef.current !== ws) return;
+      setConn("connected");
+      retryRef.current = 0;
+      addLog("WebSocket connected", "system", "ws");
+    };
+    ws.onmessage = (e) => {
+      if (wsRef.current !== ws) return;
+      try {
+        const d = JSON.parse(e.data) as WSMessage;
+        if (d.type === "heartbeat") {
+          setBeat(d.beat);
+          if (d.beat % 10 === 1)
+            addLog(`Heartbeat #${d.beat} - uptime ${d.uptime_seconds.toFixed(0)}s`, "heartbeat", "hb");
+        } else if (d.type === "agent") {
+          addLog(d.msg ?? d.event ?? "agent", "agent", d.event ?? "agent");
+          if (d.event === "eval_done") window.dispatchEvent(new CustomEvent("scan-done"));
+          if (d.event === "reeval_done") {
+            window.dispatchEvent(new CustomEvent("reevaluate-done"));
+            window.dispatchEvent(new CustomEvent("leads-refresh"));
+          }
+          if (d.event === "cleanup_done") {
+            window.dispatchEvent(new CustomEvent("cleanup-done"));
+            window.dispatchEvent(new CustomEvent("leads-refresh"));
+          }
+          if (d.event === "auto_discard_done") window.dispatchEvent(new CustomEvent("leads-refresh"));
+        } else if (d.type === "LEAD_UPDATED" && d.data) {
+          window.dispatchEvent(new CustomEvent("lead-updated", { detail: d.data }));
+        } else if (d.type === "HOT_X_LEAD" && d.data) {
+          window.dispatchEvent(new CustomEvent("hot-x-lead", { detail: d.data }));
+          if ("Notification" in window && Notification.permission === "granted") {
+            const lead = d.data as Lead;
+            new Notification("Hot X lead", { body: `${lead.company}: ${lead.title}` });
+          }
+        } else if (
+          d.type.startsWith("ACCOUNT_")
+          || d.type.startsWith("OPPORTUNITY_")
+          || d.type.startsWith("CONTACT_")
+          || d.type.startsWith("CASE_STUDY_")
+          || d.type.startsWith("AGENCY_PROFILE_")
+          || d.type.startsWith("INTERACTION_")
+          || d.type.startsWith("SUPPRESSION_")
+          || d.type.startsWith("CAMPAIGN_")
+          || d.type.startsWith("WEBSITE_AUDIT_")
+        ) {
+          window.dispatchEvent(new CustomEvent("sales-refresh", { detail: d.data }));
+        }
+      } catch { /* ignore */ }
+    };
+    ws.onclose = () => {
+      if (wsRef.current !== ws) return;
+      setConn("disconnected");
+      wsRef.current = null;
+      wsEndpointRef.current = "";
+      if (manuallyClosedRef.current) return;
+      if (retryRef.current >= MAX_RETRIES) {
+        setSidecarError("Backend unreachable. Restart JustHireUs or check the backend process.");
+        setPort(null);
+        setApiToken(null);
+        addLog("Backend unreachable after repeated WebSocket reconnect attempts", "system", "ws");
+        return;
+      }
+      const delay = Math.min(1000 * Math.pow(2, retryRef.current), MAX_RETRY_DELAY);
+      const jitter = delay * (0.5 + Math.random() * 0.5);
+      retryRef.current += 1;
+      retryTimerRef.current = window.setTimeout(() => connect(p, token), jitter);
+    };
+    ws.onerror = () => ws.close();
+  }, [addLog]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    let poll: number | undefined;
+    (async () => {
+      let token: string | null = null;
+      let currentPort: number | null = null;
+      let backendReady = false;
+      let pendingEndpoint = "";
+      let publishedEndpoint = "";
+      const publishReadyBackend = async (p: number, t: string) => {
+        const endpoint = `${p}:${t}`;
+        if (backendReady && publishedEndpoint === endpoint) return;
+        if (pendingEndpoint === endpoint) return;
+        pendingEndpoint = endpoint;
+        const seq = ++readinessSeqRef.current;
+        setConn("connecting");
+        const ready = await waitForBackendReady(p, () => !cancelled && readinessSeqRef.current === seq);
+        if (pendingEndpoint === endpoint) pendingEndpoint = "";
+        if (!ready || cancelled || readinessSeqRef.current !== seq) {
+          if (!cancelled && readinessSeqRef.current === seq) {
+            backendReady = false;
+            setPort(null);
+            setApiToken(null);
+            setSidecarError(`Backend did not become ready on port ${p}.`);
+          }
+          return;
+        }
+        backendReady = true;
+        publishedEndpoint = endpoint;
+        setSidecarError(null);
+        setApiToken(t);
+        setPort(p);
+        connect(p, t);
+      };
+      const maybePublish = () => {
+        if (token && currentPort && publishedEndpoint !== `${currentPort}:${token}`) {
+          backendReady = false;
+        }
+        if (token && currentPort) void publishReadyBackend(currentPort, token);
+      };
+      const devBackend = readDevBackendConfig();
+      if (devBackend) {
+        token = devBackend.token;
+        currentPort = devBackend.port;
+        addLog(`Using dev backend on port ${devBackend.port}`, "system", "sidecar");
+        maybePublish();
+        return;
+      }
+      const syncSidecar = async () => {
+        try {
+          const err = await invoke<string>("get_sidecar_error");
+          setSidecarError(err);
+        } catch { /* no sidecar error */ }
+        try {
+          token = await invoke<string>("get_api_token");
+        } catch { /* not ready */ }
+        try {
+          const p = await invoke<number>("get_sidecar_port");
+          currentPort = p;
+        } catch { /* not ready */ }
+        maybePublish();
+      };
+      await syncSidecar();
+      poll = window.setInterval(() => {
+        if (!cancelled && (!token || !currentPort || !backendReady)) void syncSidecar();
+      }, 1000);
+      try {
+        unlisten = await listen<number>("sidecar-port", ev => {
+          currentPort = ev.payload;
+          maybePublish();
+        });
+        const unlistenToken = await listen<string>("sidecar-token", ev => {
+          token = ev.payload;
+          maybePublish();
+        });
+        const unlistenError = await listen<string>("sidecar-error", ev => {
+          setSidecarError(ev.payload);
+          addLog(ev.payload, "system", "sidecar");
+        });
+        const unlistenTerminated = await listen("sidecar-terminated", () => {
+          readinessSeqRef.current += 1;
+          currentPort = null;
+          token = null;
+          backendReady = false;
+          pendingEndpoint = "";
+          publishedEndpoint = "";
+          setPort(null);
+          setApiToken(null);
+          setConn("disconnected");
+          addLog("Backend sidecar terminated", "system", "sidecar");
+        });
+        const prevUnlisten = unlisten;
+        unlisten = () => { prevUnlisten?.(); unlistenToken(); unlistenError(); unlistenTerminated(); };
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        setSidecarError(`Desktop event bridge unavailable: ${message}`);
+        addLog(`Desktop event bridge unavailable: ${message}`, "system", "sidecar");
+      }
+    })();
+    return () => {
+      cancelled = true;
+      readinessSeqRef.current += 1;
+      if (poll !== undefined) window.clearInterval(poll);
+      unlisten?.();
+      manuallyClosedRef.current = true;
+      if (retryTimerRef.current !== null) window.clearTimeout(retryTimerRef.current);
+      if (wsRef.current) wsRef.current.onclose = null;
+      wsRef.current?.close();
+    };
+  }, [connect]);
+
+  return { conn, port, apiToken, sidecarError, logs, beat, addLog };
+}

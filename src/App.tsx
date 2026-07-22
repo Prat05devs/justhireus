@@ -1,0 +1,373 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { AnimatePresence } from "framer-motion";
+import SettingsModal from "./features/settings/SettingsModal";
+import "./index.css";
+import "./styles/justhireus.css";
+import type { ApiFetch, PipelineTab, View } from "./types";
+import { createApiFetch } from "./api/client";
+import { useAppShellState } from "./shared/context/AppContext";
+import { ONBOARDING_KEY } from "./shared/lib/leadUtils";
+import { useWS } from "./shared/hooks/useWS";
+import { useLeads } from "./shared/hooks/useLeads";
+import { useDueFollowups } from "./shared/hooks/useDueFollowups";
+import { useGraphStats } from "./shared/hooks/useGraphStats";
+import { useKeyboardShortcuts } from "./shared/hooks/useKeyboardShortcuts";
+import { Sidebar } from "./shared/components/Sidebar";
+import { Topbar } from "./shared/components/Topbar";
+import ErrorBoundary from "./shared/components/ErrorBoundary";
+import { DashboardView } from "./features/dashboard/DashboardView";
+import { ApplyJobView } from "./features/apply/ApplyJobView";
+import { PipelineView } from "./features/pipeline/PipelineView";
+import { GraphView } from "./features/graph/GraphView";
+import { ActivityView } from "./features/activity/ActivityView";
+import { ProfileView } from "./features/profile/ProfileView";
+import { IngestionView } from "./features/profile/IngestionView";
+import { ApprovalDrawer } from "./features/pipeline/components/ApprovalDrawer";
+import { OnboardingWizard } from "./shared/components/OnboardingWizard";
+import { HelpChat } from "./shared/components/HelpChat";
+import { useSalesPipeline } from "./shared/hooks/useSalesPipeline";
+import { SalesDashboardView } from "./features/sales/SalesDashboardView";
+import { SalesPipelineView } from "./features/sales/SalesPipelineView";
+import { AgencyProfileView } from "./features/sales/AgencyProfileView";
+import { SalesActivityView } from "./features/sales/SalesActivityView";
+import { SalesOnboardingWizard } from "./features/sales/SalesOnboardingWizard";
+import { SalesCampaignsView } from "./features/sales/SalesCampaignsView";
+import { SalesLeadInboxView } from "./features/sales/SalesLeadInboxView";
+import { usePretextLayout } from "./shared/hooks/usePretextLayout";
+
+const SALES_ONBOARDING_KEY = "justhireus:sales-onboarding:v1";
+
+const PIPELINE_VIEW_TO_TAB: Partial<Record<View, PipelineTab>> = {
+  pipeline: "all",
+  "pipeline-hot": "hot",
+  "pipeline-found": "found",
+  "pipeline-evaluated": "evaluated",
+  "pipeline-generated": "generated",
+  "pipeline-applied": "applied",
+  "pipeline-discarded": "discarded",
+};
+
+export default function App() {
+  usePretextLayout();
+  const { conn, port, apiToken, sidecarError, logs, addLog: wsAddLog } = useWS();
+  const api = useMemo<ApiFetch | null>(() => {
+    if (!port || !apiToken) return null;
+    return createApiFetch(port, apiToken);
+  }, [port, apiToken]);
+  const { leads, setLeads, loading: leadsLoading, error: leadsError } = useLeads(api, wsAddLog);
+  const dueFollowups = useDueFollowups(api);
+  const stats  = useGraphStats(api);
+  const sales = useSalesPipeline(api);
+  const {
+    view, setView, sel, setSel, showSettings, setShowSettings, showOnboarding,
+    setShowOnboarding, applyDraft, setApplyDraft, applyAutoFocus, setApplyAutoFocus,
+    scanning, setScanning, reevaluating, setReevaluating, cleaning, setCleaning,
+    scanErr, setScanErr, closeDrawer,
+  } = useAppShellState();
+  // Always pass the live version of the selected lead so the drawer reflects real-time updates
+  const liveSel = sel ? (leads.find(l => l.job_id === sel.job_id) ?? sel) : null;
+  const [startupSeconds, setStartupSeconds] = useState(0);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem("jhu-sidebar-collapsed") === "1");
+  const [showSalesOnboarding, setShowSalesOnboarding] = useState(false);
+
+  useEffect(() => {
+    localStorage.setItem("jhu-sidebar-collapsed", sidebarCollapsed ? "1" : "0");
+  }, [sidebarCollapsed]);
+
+  useEffect(() => {
+    if (!sales.loading && !sales.profile && localStorage.getItem(SALES_ONBOARDING_KEY) !== "done") {
+      setShowSalesOnboarding(true);
+    }
+  }, [sales.loading, sales.profile]);
+
+  useEffect(() => {
+    const h = () => setScanning(false);
+    window.addEventListener("scan-done", h);
+    return () => window.removeEventListener("scan-done", h);
+  }, []);
+
+  useEffect(() => {
+    if (api) return;
+    const started = Date.now();
+    const timer = window.setInterval(() => {
+      setStartupSeconds(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [api]);
+
+  useKeyboardShortcuts({
+    onEscape: closeDrawer,
+    onCmdK: () => setView("sales-pipeline"),
+    onCmdComma: () => setShowSettings(true),
+  });
+
+  useEffect(() => {
+    if (view !== "apply" || !applyAutoFocus) return;
+    const timer = window.setTimeout(() => setApplyAutoFocus(false), 0);
+    return () => window.clearTimeout(timer);
+  }, [view, applyAutoFocus]);
+
+  useEffect(() => {
+    const h = () => setReevaluating(false);
+    window.addEventListener("reevaluate-done", h);
+    return () => window.removeEventListener("reevaluate-done", h);
+  }, []);
+
+  useEffect(() => {
+    const h = () => setCleaning(false);
+    window.addEventListener("cleanup-done", h);
+    return () => window.removeEventListener("cleanup-done", h);
+  }, []);
+
+  const onScan = useCallback(async () => {
+    if (!port || !api || scanning) return;
+    setScanning(true); setScanErr(null);
+    try {
+      const r = await api(`/api/v1/scan`, { method: "POST" });
+      if (!r.ok) {
+        const detail = await r.json().then(d => d.detail).catch(() => "");
+        throw new Error(detail || "Backend unreachable");
+      }
+    } catch (e: any) {
+      setScanErr(e.message || "Scan failed"); setScanning(false);
+    }
+  }, [port, api, scanning]);
+
+  const onStopScan = useCallback(async () => {
+    if (!port || !api) return;
+    try { await api(`/api/v1/scan/stop`, { method: "POST" }); }
+    catch { /* ignore */ }
+  }, [port, api]);
+
+  const onReevaluateJobs = useCallback(async () => {
+    if (!port || !api || reevaluating || scanning) return;
+    setReevaluating(true); setScanErr(null);
+    try {
+      const r = await api(`/api/v1/leads/reevaluate`, { method: "POST" });
+      if (!r.ok) {
+        const detail = await r.json().then(d => d.detail).catch(() => "");
+        throw new Error(detail || "Re-evaluation failed");
+      }
+    } catch (e: any) {
+      const msg = e.message || "Re-evaluation failed";
+      setScanErr(msg); setReevaluating(false);
+      wsAddLog(msg, "system", "reeval");
+    }
+  }, [port, api, reevaluating, scanning, wsAddLog]);
+
+  const onStopReevaluate = useCallback(async () => {
+    if (!port || !api) return;
+    try { await api(`/api/v1/leads/reevaluate/stop`, { method: "POST" }); }
+    catch { /* ignore */ }
+  }, [port, api]);
+
+  const onCleanupLeads = useCallback(async () => {
+    if (!port || !api || scanning || reevaluating || cleaning) return;
+    const ok = window.confirm("Discard obvious bad rows like HN discussion comments and non-job content? This keeps the rows in Discarded with a cleanup reason.");
+    if (!ok) return;
+    setCleaning(true); setScanErr(null);
+    try {
+      const r = await api(`/api/v1/leads/cleanup`, { method: "POST" });
+      if (!r.ok) {
+        const detail = await r.json().then(d => d.detail).catch(() => "");
+        throw new Error(detail || "Cleanup failed");
+      }
+      const result = await r.json();
+      wsAddLog(`Cleanup discarded ${result.discarded ?? 0} bad rows after scanning ${result.scanned ?? 0}`, "system", "cleanup");
+      window.dispatchEvent(new CustomEvent("leads-refresh"));
+    } catch (e: any) {
+      const msg = e.message || "Cleanup failed";
+      setScanErr(msg);
+      wsAddLog(msg, "system", "cleanup");
+    } finally {
+      setCleaning(false);
+    }
+  }, [port, api, scanning, reevaluating, cleaning, wsAddLog]);
+
+  const deleteLead = useCallback(async (jobId: string) => {
+    if (!port || !api) return;
+    await api(`/api/v1/leads/${jobId}`, { method: "DELETE" });
+    setLeads(prev => prev.filter(l => l.job_id !== jobId));
+  }, [port, api, setLeads]);
+
+  const pipelineTab = PIPELINE_VIEW_TO_TAB[view] || "all";
+  const isPipelineView = Boolean(PIPELINE_VIEW_TO_TAB[view]);
+  const salesCounts = {
+    accounts: sales.accounts.length,
+    qualified: sales.opportunities.filter(opportunity => opportunity.total_score >= 70 && !["won", "lost", "disqualified", "do_not_contact"].includes(opportunity.stage)).length,
+    meetings: sales.opportunities.filter(opportunity => opportunity.stage === "meeting_booked").length,
+  };
+
+  if (!api) {
+    return (
+      <>
+        <StartupScreen conn={conn} port={port} seconds={startupSeconds} sidecarError={sidecarError} />
+      </>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <Sidebar
+        view={view}
+        setView={setView}
+        salesCounts={salesCounts}
+        collapsed={sidebarCollapsed}
+        onToggleCollapsed={() => setSidebarCollapsed(value => !value)}
+        onSettings={() => setShowSettings(true)}
+      />
+      <div className="app-main">
+        <Topbar view={view} onSettings={() => setShowSettings(true)} />
+        <main className="app-content">
+          {view === "sales-dashboard" && <ErrorBoundary label="Sales Dashboard" api={api ?? undefined}><SalesDashboardView accounts={sales.accounts} opportunities={sales.opportunities} profile={sales.profile} caseStudies={sales.caseStudies} loading={sales.loading} error={sales.error} setView={setView} /></ErrorBoundary>}
+          {view === "sales-leads" && <ErrorBoundary label="Lead Inbox" api={api ?? undefined}><SalesLeadInboxView api={api} refreshPipeline={sales.refresh} /></ErrorBoundary>}
+          {view === "sales-pipeline" && <ErrorBoundary label="Sales Pipeline" api={api ?? undefined}><SalesPipelineView api={api} accounts={sales.accounts} opportunities={sales.opportunities} loading={sales.loading} error={sales.error} refresh={sales.refresh} /></ErrorBoundary>}
+          {view === "sales-campaigns" && <ErrorBoundary label="Campaigns & Audits" api={api ?? undefined}><SalesCampaignsView api={api} profile={sales.profile} accounts={sales.accounts} campaigns={sales.campaigns} audits={sales.audits} loading={sales.loading} error={sales.error} refresh={sales.refresh} /></ErrorBoundary>}
+          {view === "sales-activity" && <ErrorBoundary label="Sales Activity" api={api ?? undefined}><SalesActivityView activity={sales.activity} accounts={sales.accounts} opportunities={sales.opportunities} caseStudies={sales.caseStudies} loading={sales.loading} error={sales.error} /></ErrorBoundary>}
+          {view === "agency-profile" && <ErrorBoundary label="Agency Profile" api={api ?? undefined}><AgencyProfileView api={api} profile={sales.profile} caseStudies={sales.caseStudies} refresh={sales.refresh} /></ErrorBoundary>}
+          {view === "apply"     && <ErrorBoundary label="Apply" api={api ?? undefined}><ApplyJobView port={port} api={api} leads={leads} openDrawer={setSel} initialInput={applyDraft} autoFocus={applyAutoFocus} /></ErrorBoundary>}
+          {view === "dashboard" && <ErrorBoundary label="Dashboard" api={api ?? undefined}><DashboardView leads={leads} dueFollowups={dueFollowups} logs={logs} setView={setView} openDrawer={setSel} scanning={scanning} reevaluating={reevaluating} cleaning={cleaning} onScan={onScan} onStopScan={onStopScan} onReevaluate={onReevaluateJobs} onStopReevaluate={onStopReevaluate} onCleanup={onCleanupLeads} scanErr={scanErr} /></ErrorBoundary>}
+          {isPipelineView  && <ErrorBoundary label="Pipeline" api={api ?? undefined}><PipelineView leads={leads} openDrawer={setSel} deleteLead={deleteLead} port={port} api={api} scanning={scanning} reevaluating={reevaluating} cleaning={cleaning} onReevaluate={onReevaluateJobs} onStopReevaluate={onStopReevaluate} onCleanup={onCleanupLeads} loading={leadsLoading || !port || !api} error={leadsError} tab={pipelineTab} /></ErrorBoundary>}
+          {view === "graph"     && <ErrorBoundary label="Graph" api={api ?? undefined}><GraphView stats={stats} /></ErrorBoundary>}
+          {view === "activity"  && <ErrorBoundary label="Activity" api={api ?? undefined}><ActivityView logs={logs} /></ErrorBoundary>}
+          {view === "profile"   && (api ? <ErrorBoundary label="Profile" api={api ?? undefined}><ProfileView api={api} setView={setView} /></ErrorBoundary> : <BackendUnavailable title="Profile" conn={conn} port={port} />)}
+          {view === "ingestion" && (api ? <ErrorBoundary label="Ingestion" api={api ?? undefined}><IngestionView api={api} /></ErrorBoundary> : <BackendUnavailable title="Add Context" conn={conn} port={port} />)}
+        </main>
+      </div>
+
+      <AnimatePresence>
+        {showSalesOnboarding && api && (
+          <SalesOnboardingWizard
+            key="sales-onboarding"
+            api={api}
+            onFinish={() => {
+              localStorage.setItem(SALES_ONBOARDING_KEY, "done");
+              setShowSalesOnboarding(false);
+              sales.refresh();
+              setView("agency-profile");
+            }}
+            onDismiss={() => {
+              localStorage.setItem(SALES_ONBOARDING_KEY, "done");
+              setShowSalesOnboarding(false);
+            }}
+          />
+        )}
+        {liveSel && api && (
+          <ApprovalDrawer key={liveSel.job_id} j={liveSel} api={api} onClose={() => setSel(null)} />
+        )}
+        {showSettings && api && (
+          <SettingsModal
+            key="settings"
+            api={api}
+            onClose={() => setShowSettings(false)}
+            onNavigate={nextView => {
+              setView(nextView);
+              setShowSettings(false);
+            }}
+          />
+        )}
+        {showOnboarding && api && !view.startsWith("sales-") && view !== "agency-profile" && (
+          <OnboardingWizard
+            key="onboarding"
+            api={api}
+            onOpenSettings={() => setShowSettings(true)}
+            onFinish={(draft) => {
+              localStorage.setItem(ONBOARDING_KEY, "done");
+              setApplyDraft(draft);
+              setView("apply");
+              setShowOnboarding(false);
+            }}
+          />
+        )}
+      </AnimatePresence>
+      {api && !view.startsWith("sales-") && view !== "agency-profile" && <HelpChat api={api} />}
+    </div>
+  );
+}
+
+function StartupScreen({ conn, port, seconds, sidecarError }: { conn: string; port: number | null; seconds: number; sidecarError: string | null }) {
+  const isSlow = seconds >= 20;
+  return (
+    <div style={{
+      minHeight: "100vh",
+      width: "100vw",
+      display: "grid",
+      placeItems: "center",
+      background: "var(--paper)",
+      color: "var(--ink)",
+      padding: 24,
+    }}>
+      <section className="card col gap-4" style={{ width: "min(720px, 100%)", padding: 30 }}>
+        <div className="row gap-3">
+          <div className="spinner" />
+          <div>
+            <div className="eyebrow">Starting JustHireUs</div>
+            <h1 style={{ fontSize: 30, marginTop: 6 }}>Preparing your local workspace</h1>
+          </div>
+        </div>
+        <p style={{ color: "var(--ink-2)", lineHeight: 1.6, maxWidth: 620 }}>
+          The desktop app is launching its bundled backend, opening the local database, and waiting for a private API token.
+          The setup guide will appear automatically as soon as the backend is ready.
+        </p>
+        <div className="row gap-2" style={{ flexWrap: "wrap" }}>
+          <span className="pill">Backend: {conn}</span>
+          <span className="pill">Port: {port ?? "pending"}</span>
+          <span className="pill">Elapsed: {seconds}s</span>
+        </div>
+        {isSlow && (
+          <div style={{
+            border: "1px solid var(--line)",
+            borderRadius: 8,
+            padding: 14,
+            background: "var(--paper-3)",
+            color: "var(--ink-2)",
+            lineHeight: 1.55,
+          }}>
+            This is taking longer than expected. If it stays here, the bundled backend failed to start.
+            On macOS, use Privacy &amp; Security &gt; Open Anyway if the app was blocked, then restart JustHireUs.
+          </div>
+        )}
+        {sidecarError && (
+          <div style={{
+            border: "1px solid var(--bad)",
+            borderRadius: 8,
+            padding: 14,
+            background: "var(--bad-soft)",
+            color: "var(--bad)",
+            lineHeight: 1.55,
+            fontFamily: "var(--font-mono)",
+            fontSize: 12,
+            whiteSpace: "pre-wrap",
+          }}>
+            {sidecarError}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function BackendUnavailable({ title, conn, port }: { title: string; conn: string; port: number | null }) {
+  return (
+    <div className="ingestion-page scroll">
+      <div className="ingestion-shell">
+        <div className="card col gap-4" style={{ padding: 28 }}>
+          <div className="row gap-3">
+            <div className="spinner" />
+            <div>
+              <div className="eyebrow">Starting local backend</div>
+              <h2 style={{ marginTop: 6 }}>{title} will appear automatically</h2>
+            </div>
+          </div>
+          <p style={{ color: "var(--ink-2)", maxWidth: 620, lineHeight: 1.6 }}>
+            JustHireUs is waiting for the local backend to publish its private API token and port. This should take a few seconds after launch.
+          </p>
+          <div className="row gap-2" style={{ flexWrap: "wrap" }}>
+            <span className="pill">Connection: {conn}</span>
+            <span className="pill">Port: {port ?? "pending"}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
